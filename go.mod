@@ -1,6 +1,6 @@
 module github.com/rancher/remotedialer
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/gorilla/mux v1.8.1
