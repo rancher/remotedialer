@@ -1,4 +1,4 @@
-FROM rancher/hardened-build-base:v1.26.12b1@sha256:cc8d9885f19001efa5cbc28198d9b5cc4abdc37c0a9b046928feb99c5958c7ab AS builder
+FROM rancher/hardened-build-base:v1.26.12b2@sha256:cee6739271958a38090022b5a60b1d23bad320d2dd9160b53f3ae9676426e6bb AS builder
 WORKDIR /app
 
 COPY . .
