@@ -4,7 +4,7 @@ COPY . .
 RUN go mod download
 RUN go build -o /app/tcp-client main.go
 
-FROM registry.suse.com/bci/bci-micro:16.1@sha256:71bccfc3e2e88dc1478e30c4f1e0f4071fafe187f3070240e3b67489fe80384a
+FROM registry.suse.com/bci/bci-micro:16.1@sha256:c8177755361bae3cfd4ac1b495a5c873807db0e8734751a29f662673b7be6fdc
 COPY --from=builder /app/tcp-client .
 
 RUN ls .
