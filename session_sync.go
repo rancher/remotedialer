@@ -4,14 +4,28 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 )
 
 var errCloseSyncConnections = errors.New("sync from client")
 
+// syncTopUnknown is the top used for SyncConnections messages, which do not include one
+const syncTopUnknown int64 = math.MaxInt64
+
 // encodeConnectionIDs serializes a slice of connection IDs
 func encodeConnectionIDs(ids []int64) []byte {
-	payload := make([]byte, 0, 8*len(ids))
+	return appendConnectionIDs(make([]byte, 0, 8*len(ids)), ids)
+}
+
+// encodeConnectionIDsWithTop serializes the highest connection ID received by the client, followed by a slice of connection IDs
+func encodeConnectionIDsWithTop(top int64, ids []int64) []byte {
+	payload := make([]byte, 0, 8*(len(ids)+1))
+	payload = binary.LittleEndian.AppendUint64(payload, uint64(top))
+	return appendConnectionIDs(payload, ids)
+}
+
+func appendConnectionIDs(payload []byte, ids []int64) []byte {
 	for _, id := range ids {
 		payload = binary.LittleEndian.AppendUint64(payload, uint64(id))
 	}
@@ -31,6 +45,16 @@ func decodeConnectionIDs(payload []byte) ([]int64, error) {
 	return result, nil
 }
 
+// decodeConnectionIDsWithTop deserializes a slice of connection IDs preceded by the highest connection ID received by the client
+func decodeConnectionIDsWithTop(payload []byte) ([]int64, int64, error) {
+	if len(payload) < 8 {
+		return nil, 0, fmt.Errorf("incorrect data format")
+	}
+	top := int64(binary.LittleEndian.Uint64(payload[:8]))
+	ids, err := decodeConnectionIDs(payload[8:])
+	return ids, top, err
+}
+
 func newSyncConnectionsMessage(connectionIDs []int64) *message {
 	return &message{
 		id:          nextid(),
@@ -39,15 +63,35 @@ func newSyncConnectionsMessage(connectionIDs []int64) *message {
 	}
 }
 
-// sendSyncConnections sends a binary message of type SyncConnections, whose payload is a list of the active connection IDs for this session
+func newSyncConnectionsTopMessage(top int64, connectionIDs []int64) *message {
+	return &message{
+		id:          nextid(),
+		messageType: SyncConnectionsTop,
+		bytes:       encodeConnectionIDsWithTop(top, connectionIDs),
+	}
+}
+
+// sendSyncConnections sends a binary message of type SyncConnections or SyncConnectionsTop, depending on the negotiated
+// protocol version, whose payload is a list of the active connection IDs for this session
 func (s *Session) sendSyncConnections() error {
-	_, err := s.writeMessage(time.Now().Add(SyncConnectionsTimeout), newSyncConnectionsMessage(s.activeConnectionIDs()))
+	s.syncLock.Lock()
+	defer s.syncLock.Unlock()
+
+	activeIDs, top := s.activeConnectionIDs()
+
+	msg := newSyncConnectionsMessage(activeIDs)
+	if s.protocolVersion >= protocolVersionSyncTop {
+		msg = newSyncConnectionsTopMessage(top, activeIDs)
+	}
+
+	_, err := s.writeMessage(time.Now().Add(SyncConnectionsTimeout), msg)
 	return err
 }
 
-// compareAndCloseStaleConnections compares the Session's activeConnectionIDs with the provided list from the client, then closing every connection not present in it
-func (s *Session) compareAndCloseStaleConnections(clientIDs []int64) {
-	serverIDs := s.activeConnectionIDs()
+// compareAndCloseStaleConnections compares the Session's activeConnectionIDs with the provided list from the client, then closing every connection not present in it.
+// Connections with an ID higher than top are kept, as the client had not received them yet when it built the list.
+func (s *Session) compareAndCloseStaleConnections(clientIDs []int64, top int64) {
+	serverIDs, _ := s.activeConnectionIDs()
 	toClose := diffSortedSetsGetRemoved(serverIDs, clientIDs)
 	if len(toClose) == 0 {
 		return
@@ -55,9 +99,15 @@ func (s *Session) compareAndCloseStaleConnections(clientIDs []int64) {
 
 	s.Lock()
 	defer s.Unlock()
+
 	for _, id := range toClose {
+		if id > top {
+			break // not continue as toClose is sorted
+		}
+
 		// Connection no longer active in the client, close it server-side
 		conn := s.removeConnectionLocked(id)
+
 		if conn != nil {
 			// Using doTunnelClose directly instead of tunnelClose, omitting unnecessarily sending an Error message
 			conn.doTunnelClose(errCloseSyncConnections)
