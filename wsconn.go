@@ -47,7 +47,7 @@ func (w *wsWrapper) WriteMessage(messageType int, deadline time.Time, data []byt
 	if deadline.IsZero() {
 		w.Lock()
 		defer w.Unlock()
-		return w.conn.WriteMessage(messageType, data)
+		return w.writeLocked(messageType, data)
 	}
 
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
@@ -57,7 +57,7 @@ func (w *wsWrapper) WriteMessage(messageType int, deadline time.Time, data []byt
 	go func() {
 		w.Lock()
 		defer w.Unlock()
-		done <- w.conn.WriteMessage(messageType, data)
+		done <- w.writeLocked(messageType, data)
 	}()
 
 	select {
@@ -66,6 +66,15 @@ func (w *wsWrapper) WriteMessage(messageType int, deadline time.Time, data []byt
 	case err := <-done:
 		return err
 	}
+}
+
+// writeLocked is the only place that sets the write deadline. The caller must hold the lock:
+// gorilla/websocket reads the deadline inside WriteMessage without protecting it.
+func (w *wsWrapper) writeLocked(messageType int, data []byte) error {
+	if err := w.conn.SetWriteDeadline(time.Now().Add(PingWaitDuration)); err != nil {
+		return err
+	}
+	return w.conn.WriteMessage(messageType, data)
 }
 
 func (w *wsWrapper) NextReader() (int, io.Reader, error) {
@@ -85,16 +94,10 @@ func (w *wsWrapper) setupDeadline() {
 		if err != nil {
 			return err
 		}
-		if err := w.conn.SetReadDeadline(time.Now().Add(PingWaitDuration)); err != nil {
-			return err
-		}
-		return w.conn.SetWriteDeadline(time.Now().Add(PingWaitDuration))
+		return w.conn.SetReadDeadline(time.Now().Add(PingWaitDuration))
 	})
 	w.conn.SetPongHandler(func(string) error {
-		if err := w.conn.SetReadDeadline(time.Now().Add(PingWaitDuration)); err != nil {
-			return err
-		}
-		return w.conn.SetWriteDeadline(time.Now().Add(PingWaitDuration))
+		return w.conn.SetReadDeadline(time.Now().Add(PingWaitDuration))
 	})
 
 }
