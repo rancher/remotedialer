@@ -31,6 +31,10 @@ type Session struct {
 	pingWait         sync.WaitGroup
 	dialer           Dialer
 	client           bool
+	maxSeenConnID    int64
+	protocolVersion  int
+	connectLock      sync.Mutex
+	syncLock         sync.RWMutex
 }
 
 // Use this defined type so we can share context between remotedialer and its clients
@@ -90,6 +94,11 @@ func (s *Session) addConnection(connID int64, conn *connection) {
 	defer s.Unlock()
 
 	s.conns[connID] = conn
+
+	if s.client && connID > s.maxSeenConnID {
+		s.maxSeenConnID = connID
+	}
+
 	if PrintTunnelData {
 		logrus.Debugf("CONNECTIONS %d %d", s.sessionKey, len(s.conns))
 	}
@@ -111,6 +120,7 @@ func (s *Session) removeConnection(connID int64) *connection {
 // The session lock must be held by the caller when calling this method
 func (s *Session) removeConnectionLocked(connID int64) *connection {
 	conn := s.conns[connID]
+
 	delete(s.conns, connID)
 	return conn
 }
@@ -123,8 +133,8 @@ func (s *Session) getConnection(connID int64) *connection {
 	return s.conns[connID]
 }
 
-// activeConnectionIDs returns an ordered list of IDs for the currently active connections
-func (s *Session) activeConnectionIDs() []int64 {
+// activeConnectionIDs returns an ordered list of IDs for the currently active connections, and the highest ID ever received
+func (s *Session) activeConnectionIDs() ([]int64, int64) {
 	s.RLock()
 	defer s.RUnlock()
 
@@ -133,7 +143,7 @@ func (s *Session) activeConnectionIDs() []int64 {
 		res = append(res, id)
 	}
 	sort.Slice(res, func(i, j int) bool { return res[i] < res[j] })
-	return res
+	return res, s.maxSeenConnID
 }
 
 // addSessionKey registers a new session key for a given client key
@@ -190,6 +200,7 @@ func (s *Session) startPings(rootCtx context.Context) {
 				if err := s.sendSyncConnections(); err != nil {
 					logrus.WithError(err).Error("Error syncing connections")
 				}
+
 			case <-t.C:
 				if err := s.sendPing(); err != nil {
 					logrus.WithError(err).Error("Error writing ping")
@@ -289,12 +300,15 @@ func (s *Session) serverConnectContext(ctx context.Context, proto, address strin
 }
 
 func (s *Session) serverConnect(deadline time.Time, proto, address string) (net.Conn, error) {
+	// Connect messages must be written in the same order as their IDs, as required by SyncConnectionsTop
+	s.connectLock.Lock()
 	connID := atomic.AddInt64(&s.nextConnID, 1)
 	conn := newConnection(connID, s, proto, address)
 
 	s.addConnection(connID, conn)
 
 	_, err := s.writeMessage(deadline, newConnect(connID, proto, address))
+	s.connectLock.Unlock()
 	if err != nil {
 		s.closeConnection(connID, err)
 		return nil, err
